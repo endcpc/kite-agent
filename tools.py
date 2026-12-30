@@ -2016,6 +2016,14 @@ def _bg_owner(ctx: ToolContext, ws: str) -> str:
     return ctx.bg_owner or ("ws:" + os.path.realpath(ws))
 
 
+def _bg_missing(shell_id: str) -> str:
+    # Background shells are processes of this server instance, owned by the run that started them.
+    return (f"No background shell with id {shell_id!r} in this run (it may have been cleaned up). Background shells "
+            "belong to the run that started them and are stopped when that run ends; they live only in the server "
+            "process (instance) that ran it, so with several server instances a shell from another run or "
+            "instance cannot be read or stopped from here. Start it again with run_shell(run_in_background=true) if needed.")
+
+
 def _bg_get(ctx: ToolContext, shell_id: str) -> _BgShell | None:
     ws = _ws(ctx)
     with _BG_LOCK:
@@ -2071,7 +2079,7 @@ def shell_output(ctx: ToolContext, shell_id: str, filter: str = "") -> dict:
     """New output and status of a background shell since the last read. filter: return only lines matching the regex (other lines are discarded)."""
     sh = _bg_get(ctx, shell_id)
     if sh is None:
-        return {"ok": False, "error": f"No background shell with id {shell_id!r} (it may have been cleaned up)."}
+        return {"ok": False, "error": _bg_missing(shell_id)}
     rx = None
     if filter:
         try:
@@ -2107,7 +2115,7 @@ def shell_output(ctx: ToolContext, shell_id: str, filter: str = "") -> dict:
 def kill_shell(ctx: ToolContext, shell_id: str) -> dict:
     sh = _bg_get(ctx, shell_id)
     if sh is None:
-        return {"ok": False, "error": f"No background shell with id {shell_id!r} (it may have been cleaned up)."}
+        return {"ok": False, "error": _bg_missing(shell_id)}
     was_running = sh.poll() is None
     sh.kill()
     return {"ok": True, "shell_id": sh.id, "killed": was_running,
