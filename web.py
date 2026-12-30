@@ -1478,6 +1478,8 @@ def chat(body: ChatIn):
         if pmode != stored["mode"]:
             d.set_session_permission(sid, mode=pmode)
         provider, model, msel = _server_model(d, body, sid)
+        # 第一個請求就命名對話（不等整輪跑完；跑到一半斷線或出錯也有標題）
+        _auto_title(d, sid, body.message)
         conv_dir = _conv_dir(WORKSPACE, sid, session.get("title") or body.message)
         if provider:
             try:
@@ -1493,7 +1495,6 @@ def chat(body: ChatIn):
                                    approval_gate=gate, provider=provider, model=model,
                                    workspace_cwd=conv_dir)
             run_agent(user_message=body.message, **kw)
-            _auto_title(d, sid, body.message)
             d.touch_session(sid)
             if project:
                 d.touch_project(project["id"])

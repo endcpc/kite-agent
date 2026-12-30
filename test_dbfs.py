@@ -413,6 +413,21 @@ try:
           and os.listdir(tmpd) == [], os.listdir(tmpd))
     pr = c.post("/api/providers", json={"name": "fake", "base_url": LLM, "api_key": "x"}).json()["provider"]
     c.put("/api/default", json={"provider_id": pr["id"], "model": "gpt-4o"})
+    # 對話標題在第一個請求開始時就存好（收到 run_started 時已經有，不等整輪結束）
+    with c.stream("POST", "/api/chat", json={"agent_id": "builtin", "message": "  title   from\nfirst request  "}) as r:
+        _buf, _it = "", r.iter_text()
+        for _ch in _it:
+            _buf += _ch
+            if "run_started" in _buf and "\n\n" in _buf.split("run_started", 1)[1]:
+                break
+        _ev = json.loads(next(ln[5:] for ln in _buf.split("\n") if ln.startswith("data:") and "run_started" in ln))
+        _ts = {x["id"]: x.get("title") for x in c.get("/api/sessions").json()["sessions"]}
+        check("session title is saved when the run starts", _ts.get(_ev["session_id"]) == "title   from first request", _ts)
+        for _ch in _it:
+            pass
+    c.delete(f"/api/sessions/{_ev['session_id']}")
+    if _ev.get("workspace_dir"):
+        c.delete("/api/files/" + _ev["workspace_dir"])      # 不留空對話資料夾，避免影響下面的資料夾計數
     BIG = os.urandom(1024 * 1024 + 333)          # > 1 MB，多塊
     r = c.post("/api/files/upload", data={"dir": "projects/up"},
                files=[("files", ("big.bin", BIG, "application/octet-stream")), ("files", ("中文.txt", "內容".encode(), "text/plain"))])
