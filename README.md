@@ -80,7 +80,19 @@ Behind a reverse proxy / PaaS, SSE connections may be timed out, buffered, cut o
 - For the old behavior (stop when the last connection drops): `KITE_CANCEL_ON_DISCONNECT=1`.
 - Other fixes: the frontend SSE parser buffers chunk by chunk per the spec (`\r\n` / `\n` / `\r` line endings, only a blank line ends an event, half lines and multi-byte characters split across chunks); `Connection: keep-alive` is no longer sent (HTTP/2 forbids hop-by-hop headers); `Cache-Control: no-cache, no-store, no-transform`; password checking is now a pure ASGI middleware (not `BaseHTTPMiddleware`, so streams don't pass through an in-memory queue); `/api/chat` is handled in a thread pool so database calls don't block other streams.
 
-Limits: the event log lives only in the memory of a **single process** (kept for 15 minutes after the run ends). With multiple workers / instances, resume requests must reach the same process (use a single worker, or configure sticky sessions on the proxy). After a server restart, running tasks are lost (in server mode, reloading the page still shows what was already written to the database).
+Limits: by default (`python web.py`, and always in browser mode) the event log lives only in the memory of a **single process** (kept for 15 minutes after the run ends); with multiple workers / instances, resume requests must reach the same process (use a single worker, or configure sticky sessions on the proxy). After a server restart, running tasks are lost (in server mode, reloading the page still shows what was already written to the database). In server mode with shared run state (`main:app`, or `KITE_RUN_STATE_DB=1`) the event log, approvals and Stop are also kept in the database so any instance can serve them; see "Several instances / function hosts" below. A run itself always executes in the process that received its `POST /api/chat`.
+
+### Several instances / function hosts (server mode)
+
+For hosts that import `main:app` and may run several instances, freeze idle ones, or buffer a POST response until the request ends (Enzonic Deploy, Vercel-style "function" hosts):
+
+- `main.py` exposes the app as `app = FastAPI()` (it returns `web.app`) and turns on shared run state (`KITE_RUN_STATE_DB=1` unless set); `python main.py` serves like `python web.py`. The app directory may be read-only; with Turso, `DATA_DIR` need not be set. `python web.py` keeps run state in memory as before unless `KITE_RUN_STATE_DB=1` is set (e.g. several workers / instances behind a load balancer).
+- Run state is shared through the database (`runstore.py`; tables `runs`, `run_events`, `run_controls`): every event of a run is written with its `seq` (in batches every `KITE_RUN_FLUSH_SEC`, `message` events at once, everything at the end), so `GET /api/runs/{id}/events` (SSE or `format=json`), reattaching via `active_run` in the history, Allow / Deny and ■ Stop work on any instance. The instance running the run polls for approvals / Stop sent to other instances every `KITE_RUN_CONTROL_SEC`; the instance that received them waits up to `KITE_RUN_ACK_WAIT_SEC` for the answer (then replies `202` with `"queued": true`). A conversation can have only one running run across all instances (`409`).
+- The running instance updates a heartbeat every `KITE_RUN_HEARTBEAT_SEC`. When it stops (instance killed or frozen) for longer than `KITE_RUN_STALE_SEC`, any instance that looks at the run ends it with an error event; if the frozen instance wakes up later it stops the run itself. Ended runs are deleted from the database after `KITE_RUN_EVENTS_TTL_HOURS`.
+- The frontend picks the `run_id` itself; when a new message gets no event within 2.5 s (POST response buffered), it receives the run through `GET /api/runs/{run_id}/events` instead and keeps the POST open without reading it.
+- Still per instance: background shells (`run_shell` with `run_in_background`; they belong to their run and stop when it ends), the collaboration hub (rooms, tasks, jobs, long-poll change notifications; a starting instance marks tasks still `running` in the database as failed), MCP tool and MCP skill caches, the temporary workspace copy for `run_shell` / `run_python` (`KITE_CACHE_DIR`, re-synced from the database on every call), browser mode's temporary workspaces, and the lock behind the editor's save conflict check (two saves of the same file at the same moment on different instances can both pass the etag check; the last one wins). Use the hub with a single long-running instance.
+- A run lasts as long as its instance keeps running it: if the host ends the request (maximum request duration) or freezes the instance after the POST finishes, the run is ended as above.
+- `KITE_RUN_STATE_DB=0` keeps run state in memory only (single process, as before), also with `main.py`.
 
 ## Workspace folders (v2.4)
 
@@ -370,6 +382,7 @@ python test_smoke.py
   ```
   Or set only `KITE_PASSWORD` (browser mode; the server stores no data).
 - **Docker**: `docker compose up -d --build`, map just one port (e.g. `8000:8000`), optionally mount `./data:/data`.
+- **Function hosts (Enzonic Deploy and similar)**: they import `main:app` (see "Several instances / function hosts"); use server mode with Turso (`DATABASE_URL` + `TURSO_AUTH_TOKEN`) so every instance shares the same database.
 - **Health check**: `GET /api/health` (no password, returns 200 JSON).
 
 ## Environment variables
@@ -403,7 +416,14 @@ python test_smoke.py
 | `KITE_WORKSPACE_TTL_HOURS` | `24` | How long browser-mode temporary workspaces are kept (hours) |
 | `KITE_SSE_KEEPALIVE_SEC` | `15` | Interval (seconds) for keepalive comments on idle SSE; lower it if your proxy's idle timeout is short |
 | `KITE_ORPHAN_APPROVAL_SEC` | `600` | Stuck waiting for approval with no client connected for this many seconds → treated as denied and stopped |
-| `KITE_CANCEL_ON_DISCONNECT` | empty | `1` = old behavior: stop the run when the last SSE connection drops (not recommended, breaks resume) |
+| `KITE_CANCEL_ON_DISCONNECT` | empty | `1` = old behavior: stop the run when the last SSE connection drops (not recommended, breaks resume; only connections to the instance running the run count) |
+| `KITE_RUN_STATE_DB` | `1` with `main:app`, empty with `python web.py` | Server mode: `1` = keep run events / approvals / Stop in the database so any instance can serve them; `0` / empty = memory only (single process) |
+| `KITE_RUN_FLUSH_SEC` | `0.25` | How often the running instance writes new events to the database (`message` events and the end of the run are written at once) |
+| `KITE_RUN_CONTROL_SEC` | `0.5` | How often the running instance checks for approvals / Stop sent to other instances |
+| `KITE_RUN_HEARTBEAT_SEC` / `KITE_RUN_STALE_SEC` | `2` / `30` | Heartbeat of a running run; a run without a heartbeat for this long is ended with an error (keep it well above clock differences between instances) |
+| `KITE_RUN_POLL_SEC` | `0.3` | How often another instance polls the database for new events of a run it is streaming |
+| `KITE_RUN_ACK_WAIT_SEC` | `5` | How long an instance waits for the running instance to apply an approval / Stop (then `202`, queued) |
+| `KITE_RUN_EVENTS_TTL_HOURS` / `KITE_RUN_CLEANUP_SEC` | `24` / `600` | Ended runs are deleted from the database after this many hours; cleanup interval in seconds |
 | `DATA_DIR` | `./data` | `data/skills` folder (imported into the database at startup; optional) and, with `KITE_LOCAL_DB=1`, the database `local.db`. Server mode keeps workspace files in the database; an old on-disk `DATA_DIR/agent_workspace` is imported once when the database has no files yet |
 | `KITE_CACHE_DIR` | system temp dir + `/kite-cache` | Server mode: temporary copy of the workspace used only by `run_shell` / `run_python` (created on first use, safe to delete at any time) |
 | `KITE_DB_FILE_MAX_MB` | `200` | Server mode: largest single file stored in the database (files are stored in 1 MiB chunks) |
@@ -510,6 +530,9 @@ mcp_skills.py     Skills over MCP (client side): entry validation, digest / fron
 skills.py         SKILL.md / .zip parsing, folder import
 netguard.py       SSRF protection, pinned-IP transport (DNS rebinding) used by MCP and the hub
 version.py        Single version constant (web.py VERSION, MCP clientInfo / User-Agent)
+main.py           Entry for hosts that import `main:app` (returns web.app; `python main.py` = `python web.py`)
+runstore.py       Server mode: run events / approvals / Stop / heartbeats in the database (several instances)
+wsfs.py           Server mode: workspace files stored in the database (+ temporary copy for run_shell / run_python)
 runctl.py         Stop (cancel tokens), approval gate (Smart mode waits for user approval), running-task registry and resumable event log (RunLog)
 db.py             Turso (HTTP API) / local SQLite data layer + schema (adds columns to older databases automatically)
 hub.py            Collaboration console core: rooms, speaking schedule, tasks / dependencies / goal breakdown, cross-instance / A2A / OpenAI / Webhook calls, hub_* tools
@@ -523,6 +546,8 @@ test_smoke.py     Smoke tests (no keys, no external connections)
 test_hub.py       Collaboration console tests (starts two interconnected instances, no keys, no external connections)
 fake_llm.py       Fake OpenAI-compatible server (for tests, can simulate tool calls)
 mock_mcp.py       Fake remote MCP server (for tests)
+test_dbfs.py      Database workspace tests (read-only app dir, two instances, optional sqld)
+test_multi.py     Several instances on one database: events / approvals / Stop / dead runs across instances (optional sqld)
 test_mcp_skills.py Skills over MCP client tests (mock skills server, no keys, no external connections)
 Dockerfile / docker-compose.yml / .env.example / requirements.txt
 ```

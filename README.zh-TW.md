@@ -80,7 +80,19 @@
 - 想要舊行為（最後一個連線中斷就停止）：`KITE_CANCEL_ON_DISCONNECT=1`。
 - 其他修正：前端 SSE 解析器依規範逐塊緩衝（`\r\n` / `\n` / `\r` 行尾、空白行才是事件邊界、跨 chunk 的半行與多位元組字元）；不再送 `Connection: keep-alive`（HTTP/2 禁止逐跳標頭）；`Cache-Control: no-cache, no-store, no-transform`；密碼驗證改為純 ASGI 中介層（不經 `BaseHTTPMiddleware`，串流不經記憶體佇列）；`/api/chat` 改在執行緒池處理，資料庫呼叫不會卡住其他串流。
 
-限制：事件紀錄只在**單一行程**的記憶體中（執行結束後保留 15 分鐘），多個 worker / 多個實例時續傳請求必須回到同一個行程（請用單一 worker，或在代理設定黏著連線）；伺服器重新啟動後執行中的任務會消失（伺服器模式重新整理頁面仍可看到已寫入資料庫的內容）。
+限制：預設（`python web.py`，以及瀏覽器模式）事件紀錄只在**單一行程**的記憶體中（執行結束後保留 15 分鐘），多個 worker / 多個實例時續傳請求必須回到同一個行程（請用單一 worker，或在代理設定黏著連線）；伺服器重新啟動後執行中的任務會消失（伺服器模式重新整理頁面仍可看到已寫入資料庫的內容）。伺服器模式開啟共用執行狀態時（`main:app`，或 `KITE_RUN_STATE_DB=1`），事件紀錄、核准與停止也存在資料庫，任何實例都能處理，見下方「多個實例 / 函式型主機」。執行本身一律在收到 `POST /api/chat` 的那個行程裡跑。
+
+### 多個實例 / 函式型主機（伺服器模式）
+
+給會匯入 `main:app`、可能同時跑多個實例、閒置時凍結實例、或把 POST 回應整段緩衝到請求結束才送出的主機（Enzonic Deploy、Vercel 類的「函式」主機）：
+
+- `main.py` 以 `app = FastAPI()` 提供應用程式（回傳 `web.app`），並開啟共用執行狀態（沒設定時 `KITE_RUN_STATE_DB=1`）；`python main.py` 與 `python web.py` 一樣啟動伺服器。程式目錄可以是唯讀的；用 Turso 時不必設 `DATA_DIR`。`python web.py` 照舊把執行狀態留在記憶體，除非設 `KITE_RUN_STATE_DB=1`（例如負載平衡後面有多個 worker / 實例）。
+- 執行狀態經由資料庫共用（`runstore.py`；資料表 `runs`、`run_events`、`run_controls`）：每個事件連同 `seq` 寫入（每 `KITE_RUN_FLUSH_SEC` 批次寫入，`message` 事件立刻寫，結束時全部寫完），所以 `GET /api/runs/{id}/events`（SSE 或 `format=json`）、從歷史的 `active_run` 接回、允許 / 拒絕與 ■ 停止在任何實例都能用。正在跑的實例每 `KITE_RUN_CONTROL_SEC` 檢查送到其他實例的核准 / 停止；收到請求的實例最多等 `KITE_RUN_ACK_WAIT_SEC` 等它回覆（之後回 `202`、`"queued": true`）。一個對話在所有實例合計同時只能有一個執行中的任務（`409`）。
+- 正在跑的實例每 `KITE_RUN_HEARTBEAT_SEC` 更新心跳。心跳停止（實例被終止或凍結）超過 `KITE_RUN_STALE_SEC`，任何查看這個執行的實例都會以錯誤事件結束它；被凍結的實例之後醒來會自己停止這個執行。已結束的執行在 `KITE_RUN_EVENTS_TTL_HOURS` 後從資料庫刪除。
+- 前端自己決定 `run_id`；新訊息送出後 2.5 秒內沒收到任何事件（POST 回應被緩衝），就改用 `GET /api/runs/{run_id}/events` 接收，POST 保持開著但不讀它。
+- 仍然是每個實例各自一份：背景 shell（`run_shell` 的 `run_in_background`；屬於啟動它的執行，執行結束就停止）、協作主控臺（聊天室、任務、job、長輪詢變更通知；實例啟動時會把資料庫裡仍是 `running` 的任務標成失敗）、MCP 工具與 MCP skills 快取、`run_shell` / `run_python` 用的工作區暫存副本（`KITE_CACHE_DIR`，每次呼叫都會從資料庫重新同步）、瀏覽器模式的暫存工作區，以及線上編輯儲存時衝突檢查用的鎖（兩個實例在同一時間儲存同一個檔案時，etag 檢查可能都通過，以最後一個為準）。協作主控臺請用單一常駐實例。
+- 執行只會持續到它的實例還在跑：主機結束請求（請求時間上限）或在 POST 結束後凍結實例，執行就會如上結束。
+- `KITE_RUN_STATE_DB=0` 讓執行狀態只留在記憶體（單一行程，舊行為），用 `main.py` 時也一樣。
 
 ## 工作區資料夾（v2.4）
 
@@ -371,6 +383,7 @@ python test_smoke.py
   ```
   或只設 `KITE_PASSWORD`（瀏覽器模式，伺服器不存資料）。
 - **Docker**：`docker compose up -d --build`，只映射一個埠（如 `8000:8000`），可掛 `./data:/data`。
+- **函式型主機（Enzonic Deploy 等）**：主機會匯入 `main:app`（見「多個實例 / 函式型主機」）；請用伺服器模式搭配 Turso（`DATABASE_URL` + `TURSO_AUTH_TOKEN`），讓所有實例共用同一個資料庫。
 - **健康檢查**：`GET /api/health`（不需密碼，回 200 JSON）。
 
 ## 環境變數
@@ -404,7 +417,14 @@ python test_smoke.py
 | `KITE_WORKSPACE_TTL_HOURS` | `24` | 瀏覽器模式暫存工作區保留時數 |
 | `KITE_SSE_KEEPALIVE_SEC` | `15` | SSE 閒置時送 keepalive 註解的間隔（秒）；代理閒置逾時很短時可調小 |
 | `KITE_ORPHAN_APPROVAL_SEC` | `600` | 卡在等待核准、且這麼多秒沒有任何用戶端連著 → 視為拒絕並停止 |
-| `KITE_CANCEL_ON_DISCONNECT` | 空 | `1` = 舊行為：最後一個 SSE 連線中斷就停止執行（不建議，會讓續傳失效） |
+| `KITE_CANCEL_ON_DISCONNECT` | 空 | `1` = 舊行為：最後一個 SSE 連線中斷就停止執行（不建議，會讓續傳失效；只計算連到正在跑這個執行的實例的連線） |
+| `KITE_RUN_STATE_DB` | 用 `main:app` 時 `1`，`python web.py` 時空白 | 伺服器模式：`1` = 執行事件 / 核准 / 停止存在資料庫，任何實例都能處理；`0` / 空白 = 只在記憶體（單一行程） |
+| `KITE_RUN_FLUSH_SEC` | `0.25` | 正在跑的實例多久把新事件寫進資料庫一次（`message` 事件與執行結束時立刻寫） |
+| `KITE_RUN_CONTROL_SEC` | `0.5` | 正在跑的實例多久檢查一次送到其他實例的核准 / 停止 |
+| `KITE_RUN_HEARTBEAT_SEC` / `KITE_RUN_STALE_SEC` | `2` / `30` | 執行中任務的心跳；超過這麼久沒有心跳就以錯誤結束（要遠大於實例之間的時鐘誤差） |
+| `KITE_RUN_POLL_SEC` | `0.3` | 其他實例串流一個執行時，多久向資料庫查一次新事件 |
+| `KITE_RUN_ACK_WAIT_SEC` | `5` | 實例等待正在跑的實例套用核准 / 停止的時間（之後回 `202`，已排入） |
+| `KITE_RUN_EVENTS_TTL_HOURS` / `KITE_RUN_CLEANUP_SEC` | `24` / `600` | 已結束的執行在這麼多小時後從資料庫刪除；清理間隔（秒） |
 | `DATA_DIR` | `./data` | `data/skills` 資料夾（啟動時匯入資料庫，可不存在）；`KITE_LOCAL_DB=1` 時資料庫 `local.db` 也在這裡。伺服器模式的工作區檔案存在資料庫；舊版留在磁碟的 `DATA_DIR/agent_workspace` 會在資料庫還沒有檔案時匯入一次 |
 | `KITE_CACHE_DIR` | 系統暫存目錄 + `/kite-cache` | 伺服器模式：只給 `run_shell` / `run_python` 用的工作區暫存副本（第一次用到才建立，隨時可刪） |
 | `KITE_DB_FILE_MAX_MB` | `200` | 伺服器模式：存進資料庫的單一檔案大小上限（以 1 MiB 為一塊存放） |
@@ -510,6 +530,9 @@ mcp_client.py     遠端 MCP 用戶端（Streamable HTTP / SSE，純 Python 實�
 skills.py         SKILL.md / .zip 解析、資料夾匯入
 netguard.py       SSRF 防護、固定 IP 的連線層（防 DNS rebinding，MCP 與協作主控臺共用）
 version.py        唯一的版本常數（web.py 的 VERSION、MCP clientInfo／User-Agent）
+main.py           給匯入 `main:app` 的主機用的入口（回傳 web.app；`python main.py` = `python web.py`）
+runstore.py       伺服器模式：執行事件 / 核准 / 停止 / 心跳存在資料庫（多個實例）
+wsfs.py           伺服器模式：工作區檔案存在資料庫（+ run_shell / run_python 用的暫存副本）
 runctl.py         停止（取消權杖）、核准閘門（智能模式等待使用者核准）、執行中任務登記與可續傳的事件紀錄（RunLog）
 db.py             Turso（HTTP API）/ 本機 SQLite 資料層 + schema（舊資料庫自動補欄位）
 hub.py            協作主控臺核心：群組、發言排程、任務 / 相依 / 目標拆解、跨實例 / A2A / OpenAI / Webhook 呼叫、hub_* 工具
@@ -524,6 +547,8 @@ test_smoke.py     冒煙測試（不需金鑰、不連外）
 test_hub.py       協作主控臺測試（啟動兩個實例互連，不需金鑰、不連外）
 fake_llm.py       假的 OpenAI 相容伺服器（測試用，可模擬工具呼叫）
 mock_mcp.py       假的遠端 MCP 伺服器（測試用）
+test_dbfs.py      資料庫工作區測試（唯讀程式目錄、兩個實例、可選 sqld）
+test_multi.py     多個實例共用一個資料庫：跨實例的事件 / 核准 / 停止 / 失聯執行（可選 sqld）
 test_mcp_skills.py MCP Skills 用戶端測試（假的 skills 伺服器，不需金鑰、不連外部服務）
 Dockerfile / docker-compose.yml / .env.example / requirements.txt
 ```
