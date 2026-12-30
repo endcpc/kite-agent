@@ -5192,7 +5192,7 @@ async function applyRunEvent(ev, seq, ctx) {
     }
   }
 }
-async function readSSE(resp, ctx) {
+async function readSSE(resp, ctx, muted) {
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   const pending = [];
@@ -5200,6 +5200,12 @@ async function readSSE(resp, ctx) {
   try {
     while (true) {
       const { done, value } = await reader.read();
+      if (muted?.()) {
+        // 已改由 GET /api/runs/{id}/events 接手：這條連線只讀到結束，不處理事件、也不主動斷線
+        // （主動斷線在 KITE_CANCEL_ON_DISCONNECT=1 時會取消執行）
+        if (done) break;
+        continue;
+      }
       if (done) { parser.push(decoder.decode()); parser.end(); }
       else parser.push(decoder.decode(value, { stream: true }));
       while (pending.length) {
@@ -5232,22 +5238,50 @@ function showReconnecting(ctx) {
   ctx.reconnNotice = d;
   autoScroll();
 }
+// 送出後這麼久都沒收到任何事件（連 run_started 都沒有）→ 視為 POST 回應被代理 / 平台整段緩衝，
+// 改用 GET /api/runs/{run_id}/events 接收（run_id 由前端先決定，不必等 POST 回應）
+const FIRST_EVENT_WAIT_MS = 2500;
 async function runStream(ctx, firstFetch) {
+  let takeover = false;
   if (firstFetch) {
-    try {
-      const resp = await firstFetch();
-      if (!resp.ok) throw await httpErr(resp);     // 4xx/5xx：執行沒有開始，不續傳
-      await readSSE(resp, ctx);
-    } catch (e) {
-      if (e.name === "AbortError" || e instanceof HttpError) throw e;
-      console.warn("Stream interrupted; resuming", e);
+    ctx.postPending = true;
+    const post = (async () => {
+      try {
+        const resp = await firstFetch();
+        if (!resp.ok) throw await httpErr(resp);     // 4xx/5xx：執行沒有開始，不續傳
+        await readSSE(resp, ctx, () => takeover);
+      } catch (e) {
+        if (e.name === "AbortError" || e instanceof HttpError) throw e;
+        console.warn("Stream interrupted; resuming", e);
+      } finally {
+        ctx.postPending = false;
+      }
+    })();
+    const postDone = post.then(() => "post");
+    postDone.catch(() => {});        // 接手後才失敗：由下面的 post.catch 處理，這裡不留未處理的 rejection
+    let timer;
+    const first = ctx.watchFirst ? await Promise.race([
+      postDone,
+      new Promise((r) => { timer = setTimeout(() => r("timer"), FIRST_EVENT_WAIT_MS); }),
+    ]).finally(() => clearTimeout(timer)) : await postDone;
+    if (first === "timer" && !ctx.progress && !ctx.ended && ctx.runId) {
+      takeover = true;
+      ctx.takeover = true;
+      post.catch((e) => {     // POST 之後才失敗（4xx/5xx）：執行沒有開始，停止接收並顯示錯誤
+        if (e instanceof HttpError && !ctx.progress) { ctx.postError = e; ctx.stopped = true; }
+      });
+    } else if (first === "timer") {
+      await post;
     }
   }
   let failures = 0, quiet = 0, notFound = 0, useJson = false;
   while (!ctx.ended && !ctx.stopped && ctx.runId) {
     ctx.reconnected = true;
-    showReconnecting(ctx);
-    await sleep(Math.min(400 * 2 ** Math.min(failures, 5), 8000));
+    if (ctx.takeover) ctx.takeover = false;      // 第一次接手不是斷線，不顯示「連線中斷」
+    else {
+      if (!(ctx.postPending && !ctx.gotStart)) showReconnecting(ctx);   // 還在等第一個請求（如冷啟動）不算斷線
+      await sleep(Math.min(400 * 2 ** Math.min(failures, 5), 8000));
+    }
     if (ctx.stopped) break;
     ctx.progress = false;
     try {
@@ -5263,7 +5297,8 @@ async function runStream(ctx, firstFetch) {
       if (e.name === "AbortError") throw e;
       if (e instanceof HttpError && e.status === 404) {
         // 還沒收到 run_started 時，POST 可能還在路上：多等幾次
-        if (ctx.gotStart || ++notFound >= 6) { ctx.lost = true; break; }
+        // POST 還沒回來（例如冷啟動中）時不算數，等它
+        if (ctx.gotStart || (!ctx.postPending && ++notFound >= 6)) { ctx.lost = true; break; }
       } else if (e instanceof HttpError && e.status === 401) throw e;
       else if (ctx.progress) failures = 0;
       if (++failures >= 30) { ctx.lost = true; break; }
@@ -5291,6 +5326,7 @@ async function streamInto(ctx, firstFetch) {
           + (state.mode === "server" ? " " + t("run.reloaded") : "")
         : t("run.noServer"), "err");
     }
+    if (ctx.postError) throw ctx.postError;
   } catch (e) {
     if (e.name !== "AbortError") showNotice(ctx.bubble, "⚠️ " + e.message, "err");
   } finally {
@@ -5332,6 +5368,7 @@ async function send(override) {
   showMessages();
   addText(newBubble("user"), text);
   const ctx = newStreamCtx(newBubble("assistant"), body.session_id, body.run_id, 0);
+  ctx.watchFirst = true;      // 新送出的請求：POST 回應若被緩衝，改用 GET 接收（見 runStream）
   ctx.bubble.innerHTML = '<span class="typing"><i></i><i></i><i></i></span>';
   autoScroll(true);
   await streamInto(ctx, () => fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" },
