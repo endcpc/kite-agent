@@ -162,6 +162,8 @@ class RunLog:
         self.subscribers = 0
         self.detached_since: float | None = time.time()   # since when no client has been watching
         self.last_message_seq = 0                         # seq of the last "message" event
+        self._sinks: list = []                            # fn(seq, event) after each append (runstore.RunPersister)
+        self.remote_viewer_at: float | None = None        # a client on another instance (runs.viewer_at)
 
     def append(self, ev: dict) -> int:
         with self._lock:
@@ -172,9 +174,30 @@ class RunLog:
             if isinstance(ev, dict) and ev.get("type") == "message":
                 self.last_message_seq = seq
             waiters = list(self._waiters)
+            sinks = list(self._sinks)
         for w in waiters:
             _safe(w)
+        for fn in sinks:
+            _safe(lambda: fn(seq, ev))
         return seq
+
+    def add_sink(self, fn) -> None:
+        with self._lock:
+            self._sinks.append(fn)
+
+    def effective_detached_since(self, remote_fresh: float = 15.0, now: float | None = None) -> "float | None":
+        """Since when nobody watches: no local subscriber and no recent client on another instance."""
+        now = now or time.time()
+        with self._lock:
+            if self.subscribers > 0:
+                return None
+            ds = self.detached_since
+        rv = self.remote_viewer_at
+        if rv is not None:
+            if now - rv < remote_fresh:
+                return None
+            ds = max(ds or 0.0, rv + remote_fresh)
+        return ds
 
     def finish(self):
         with self._lock:
@@ -331,7 +354,7 @@ class RunRegistry:
         for rid, tok, gate, lg in items:
             if gate is None or lg is None or not gate.pending():
                 continue
-            ds = lg.detached_since
+            ds = lg.effective_detached_since()
             if ds is not None and now - ds >= grace:
                 tok.cancel()
                 out.append(rid)

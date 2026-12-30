@@ -3,7 +3,11 @@
 runs all of web.py's setup (DB, skills, routes, background sweeper)."""
 import os
 
-import web
+# Hosts that import main:app may run several instances: keep run state (events, approvals, Stop) in the
+# database so any instance can serve any request (see runstore.py). Set KITE_RUN_STATE_DB=0 to turn it off.
+os.environ.setdefault("KITE_RUN_STATE_DB", "1")
+
+import web  # noqa: E402
 
 FastAPI = lambda *args, **kwargs: web.app  # noqa: E731  (return the real app)
 app = FastAPI()

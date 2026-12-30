@@ -50,6 +50,7 @@ import wsfs
 import agent as agent_mod
 from agent import Store, _auto_title, db_history, resolve_default, run_agent, server_run_kwargs
 from runctl import RUNS, ApprovalGate, CancelToken, RunLog
+import runstore
 
 # db.py validates stored permission modes against its own list; keep it in sync with permissions.MODES
 # (e.g. "plan") so a conversation's mode survives a reload. No-op once db.py lists every mode itself.
@@ -178,6 +179,14 @@ def api_logout():
 
 db = db_mod.DB() if MODE == "server" else None
 DISABLED = tools_mod.server_disabled_tools(MODE, HAS_PASSWORD)
+
+# 伺服器模式：執行（run）的事件紀錄、核准、停止也存在資料庫（runstore.py），任何一個實例都能接手
+# 讀事件 / 核准 / 停止（函式型主機：多個實例、POST 回應被緩衝、閒置休眠）。
+# main.py（給匯入 main:app 的主機）預設開啟；python web.py 預設關閉（只留在記憶體，與舊版相同），KITE_RUN_STATE_DB=1 可開啟。
+RSTORE = None
+if MODE == "server" and os.environ.get("KITE_RUN_STATE_DB", "").strip().lower() in ("1", "true", "yes", "on"):
+    RSTORE = runstore.RunStore(db)
+    RSTORE.start_cleanup()
 
 # 伺服器模式：所有工作區檔案都存在資料庫（wsfs.DBFS，files / file_chunks 資料表），不使用伺服器硬碟；
 # 只有 run_shell / run_python 這類子行程會在暫存目錄（KITE_CACHE_DIR）用一份同步過的鏡像，隨時可刪。
@@ -407,6 +416,16 @@ def start_run(run_fn, run_id: str, cancel: CancelToken, start_event: dict,
     log = RunLog(run_id, session_id)
     log.append(start_event)
     gate = gate_factory(log.append) if gate_factory else None
+    persist = None
+    if RSTORE is not None:
+        # 先在資料庫登記（一個對話同時只能有一個執行中的 run，跨實例也一樣），再開始執行
+        persist = runstore.RunPersister(RSTORE, log, cancel, session_id)
+        persist.gate = gate
+        try:
+            persist.create()
+        except runstore.RunConflict:
+            raise HTTPException(409, "This conversation still has a running task (possibly on another server "
+                                     "instance), or this run_id already exists; wait for it to finish or stop it first")
 
     def worker():
         try:
@@ -417,11 +436,71 @@ def start_run(run_fn, run_id: str, cancel: CancelToken, start_event: dict,
             RUNS.remove(run_id)
             log.append(end_event)
             log.finish()
+            if persist is not None:
+                persist.finish()
 
     RUNS.add(run_id, cancel, gate, log)
     RUNS.start_reaper()
+    if persist is not None:
+        persist.start()
     threading.Thread(target=worker, daemon=True, name=f"kite-{run_id}").start()
     return log
+
+
+def _db_run_done(row: dict | None, cursor: int) -> bool:
+    """資料庫裡的 run 已結束、而且 cursor 已讀到最後一個事件（或紀錄已被清掉）。"""
+    if row is None:
+        return True
+    last = int(row.get("last_seq") or 0)
+    return row["status"] != "running" and last > 0 and cursor >= last
+
+
+def _db_run_check(row: dict | None):
+    """執行中但擁有者實例停止心跳 → 結束它（錯誤事件 + stream_end）；dead 但還沒補完事件 → 補完。"""
+    if row is None:
+        return
+    if (row["status"] == "running" and RSTORE.is_stale(row)) or \
+            (row["status"] == "dead" and not int(row.get("last_seq") or 0)):
+        RSTORE.reap(row["run_id"])
+
+
+def sse_from_db(run_id: str, after: int = 0) -> StreamingResponse:
+    """另一個實例在跑的 run：從資料庫（run_events）輪詢，以同樣的 SSE 格式（同樣的 id / data）送出。"""
+
+    async def gen():
+        yield SSE_PAD
+        cursor, last_out, last_view, errors = after, time.time(), 0.0, 0
+        while True:
+            try:
+                now = time.time()
+                if now - last_view >= runstore.VIEWER_SEC:      # 告訴擁有者「有人在看」（孤兒核准判斷）
+                    last_view = now
+                    await asyncio.to_thread(RSTORE.touch_viewer, run_id)
+                items = await asyncio.to_thread(RSTORE.events_after, run_id, cursor)
+                if items:
+                    yield "".join(f"id: {q}\ndata: {text}\n\n" for q, text in items)
+                    cursor, last_out = items[-1][0], time.time()
+                    if len(items) >= 500:
+                        continue
+                row = await asyncio.to_thread(RSTORE.get, run_id)
+                errors = 0
+                if _db_run_done(row, cursor):
+                    break
+                if row["status"] != "running" or RSTORE.is_stale(row):
+                    await asyncio.to_thread(_db_run_check, row)
+                    await asyncio.sleep(0.05)
+                    continue
+            except Exception as exc:  # noqa: BLE001  資料庫暫時連不上：稍後重試；太久就斷線讓用戶端續傳
+                errors += 1
+                if errors >= 20:
+                    print(f"run {run_id}: reading events from the database failed: {exc}")
+                    break
+            if time.time() - last_out >= KEEPALIVE_SEC:
+                yield ": keepalive\n\n"
+                last_out = time.time()
+            await asyncio.sleep(runstore.POLL_SEC)
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 def sse_from_log(log: RunLog, after: int = 0, cancel: CancelToken | None = None) -> StreamingResponse:
@@ -697,6 +776,10 @@ def session_history(session_id: str):
     # 先取執行中任務的快照、再讀歷史：resume_after 之前的訊息一定已在歷史裡
     lg = RUNS.active_for_session(session_id)
     active = {"run_id": lg.run_id, "resume_after": lg.last_message_seq} if lg else None
+    if active is None and RSTORE is not None:
+        r = RSTORE.active_for_session(session_id)     # 在另一個實例上跑
+        if r:
+            active = {"run_id": r["run_id"], "resume_after": RSTORE.last_message_seq(r["run_id"])}
     return {"messages": db_history(d, session_id), "state": d.get_session_state(session_id),
             "active_run": active, "model": d.get_session_model(session_id)}
 
@@ -1423,7 +1506,7 @@ def _new_run_id(requested: str | None) -> str:
         rid = str(requested).strip()
         if not _RUN_ID_RE.match(rid):
             raise HTTPException(400, "Invalid run_id format (run_ followed by 16–32 lowercase hex characters)")
-        if RUNS.exists(rid):
+        if RUNS.exists(rid) or (RSTORE is not None and RSTORE.exists(rid)):
             raise HTTPException(409, "run_id already exists")
         return rid
     return f"run_{uuid.uuid4().hex[:16]}"
@@ -1433,6 +1516,11 @@ def _busy_check(sid: str | None):
     if sid and RUNS.active_for_session(sid) is not None:
         lg = RUNS.active_for_session(sid)
         raise HTTPException(409, f"This conversation still has a running task ({lg.run_id if lg else ''}); wait for it to finish or stop it first")
+    if sid and RSTORE is not None:
+        r = RSTORE.active_for_session(sid)
+        if r:
+            raise HTTPException(409, f"This conversation still has a running task ({r['run_id']}, on another "
+                                     "server instance); wait for it to finish or stop it first")
 
 
 def _server_model(d, body: "ChatIn", sid: str) -> tuple[dict | None, str, dict]:
@@ -1585,7 +1673,10 @@ def run_events(run_id: str, request: Request, after: int | None = None,
       回傳 {"events": [{"seq", "event"}], "next": 最後 seq, "done": 是否已送完}。
     """
     log = RUNS.log(run_id)
-    if log is None:
+    row = None
+    if log is None and RSTORE is not None and _RUN_ID_RE.match(run_id):
+        row = RSTORE.get(run_id)          # 另一個實例在跑（或跑過）：從資料庫讀
+    if log is None and row is None:
         raise HTTPException(404, "No event log found for this run (it may have expired or the server restarted)")
     if after is None:
         try:
@@ -1593,6 +1684,10 @@ def run_events(run_id: str, request: Request, after: int | None = None,
         except ValueError:
             after = 0
     after = max(0, after)
+    if log is None:
+        if format == "json":
+            return _json_from_db(run_id, after, wait)
+        return sse_from_db(run_id, after)
     if format == "json":
         wait = max(0.0, min(float(wait), 55.0))
         deadline = time.time() + wait
@@ -1615,10 +1710,57 @@ def run_events(run_id: str, request: Request, after: int | None = None,
     return sse_from_log(log, after, RUNS.token(run_id))
 
 
+def _json_from_db(run_id: str, after: int, wait: float) -> JSONResponse:
+    """format=json 長輪詢（資料庫版）：回傳格式與記憶體版相同。"""
+    wait = max(0.0, min(float(wait), 55.0))
+    deadline = time.time() + wait
+    try:
+        RSTORE.touch_viewer(run_id)
+    except Exception:  # noqa: BLE001
+        pass
+    while True:
+        items = RSTORE.events_after(run_id, after)
+        row = RSTORE.get(run_id)
+        cursor = items[-1][0] if items else after
+        done = _db_run_done(row, cursor)
+        if not done and row is not None and (row["status"] != "running" or RSTORE.is_stale(row)):
+            _db_run_check(row)
+            if not items:
+                continue
+        if items or done or time.time() >= deadline:
+            break
+        time.sleep(min(runstore.POLL_SEC, max(0.0, deadline - time.time())))
+    return JSONResponse({"run_id": run_id,
+                         "events": [{"seq": q, "event": json.loads(t)} for q, t in items],
+                         "next": cursor, "done": bool(done)},
+                        headers={"Cache-Control": "no-store"})
+
+
+def _remote_run(run_id: str) -> dict | None:
+    """在另一個實例上執行中的 run（資料庫）；擁有者已停止心跳的會在這裡被結束並回傳 None。"""
+    if RSTORE is None or not _RUN_ID_RE.match(run_id):
+        return None
+    row = RSTORE.get(run_id)
+    if row is None or row["status"] != "running":
+        return None
+    if RSTORE.is_stale(row):
+        RSTORE.reap(run_id)
+        return None
+    return row
+
+
 @app.post("/api/runs/{run_id}/cancel")
 def cancel_run(run_id: str):
     """停止按鈕：中斷 LLM 串流、終止執行中的子行程與 MCP 呼叫。"""
-    return {"ok": RUNS.cancel(run_id), "run_id": run_id}
+    if RUNS.token(run_id) is not None or _remote_run(run_id) is None:
+        return {"ok": RUNS.cancel(run_id), "run_id": run_id}
+    # 另一個實例在跑：寫進資料庫，擁有者在 KITE_RUN_CONTROL_SEC 內看到並停止；等它回覆幾秒
+    cid = RSTORE.add_control(run_id, "cancel")
+    res = RSTORE.wait_control(cid, runstore.ACK_WAIT_SEC)
+    out = {"ok": res != 0, "run_id": run_id}
+    if res is None:
+        out["queued"] = True
+    return out
 
 
 class ApproveIn(BaseModel):
@@ -1631,13 +1773,23 @@ class ApproveIn(BaseModel):
 def approve_run(run_id: str, body: ApproveIn):
     """智能權限模式：回覆核准卡片（允許 / 拒絕 / 本對話都允許此類操作）。"""
     gate = RUNS.gate(run_id)
+    out = {"ok": True, "run_id": run_id, "call_id": body.call_id,
+           "allow": body.allow, "remember": bool(body.remember and body.allow)}
     if gate is None:
-        raise HTTPException(404, "No running task found (it may have finished or been stopped)")
+        if RUNS.token(run_id) is not None or _remote_run(run_id) is None:
+            raise HTTPException(404, "No running task found (it may have finished or been stopped)")
+        # 另一個實例在跑：寫進資料庫，等擁有者套用（KITE_RUN_ACK_WAIT_SEC 內沒回覆 → 202，已排入）
+        cid = RSTORE.add_control(run_id, "approve", body.call_id, body.allow, body.remember)
+        res = RSTORE.wait_control(cid, runstore.ACK_WAIT_SEC)
+        if res == 0:
+            raise HTTPException(409, "This approval request was already handled or does not exist")
+        if res is None:
+            return JSONResponse({**out, "queued": True}, status_code=202)
+        return out
     ok = gate.resolve(body.call_id, body.allow, body.remember)
     if not ok:
         raise HTTPException(409, "This approval request was already handled or does not exist")
-    return {"ok": True, "run_id": run_id, "call_id": body.call_id,
-            "allow": body.allow, "remember": bool(body.remember and body.allow)}
+    return out
 
 
 # ---------------------------------------------------------------- 供應商（伺服器模式，金鑰一律遮罩）
