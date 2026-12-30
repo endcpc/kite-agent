@@ -201,9 +201,14 @@ def _ensure_builtin_agent():
     if db.get_agent("builtin"):
         return
     d = db_mod.DEFAULT_AGENT
-    db.create_agent("builtin", {k: d[k] for k in (
-        "name", "description", "avatar", "system_prompt", "temperature",
-        "max_tokens", "max_iterations", "default_permission_mode")})
+    try:
+        db.create_agent("builtin", {k: d[k] for k in (
+            "name", "description", "avatar", "system_prompt", "temperature",
+            "max_tokens", "max_iterations", "default_permission_mode")})
+    except Exception:  # noqa: BLE001
+        # another instance starting at the same moment created it first (UNIQUE); anything else is re-raised
+        if not db.get_agent("builtin"):
+            raise
     db.execute("UPDATE agents SET is_builtin = 1 WHERE id = 'builtin'")
 
 
@@ -215,7 +220,11 @@ def _seed_preset_agents():
         if p["id"] in seeded:
             continue
         if not db.get_agent(p["id"]) and p["name"] not in names:
-            db.create_agent(p["id"], p)
+            try:
+                db.create_agent(p["id"], p)
+            except Exception:  # noqa: BLE001  (created by another instance starting at the same moment)
+                if not db.get_agent(p["id"]):
+                    raise
         seeded.add(p["id"])
     db.set_setting(db_mod.SETTING_PRESETS_SEEDED, json.dumps(sorted(seeded)))
 
